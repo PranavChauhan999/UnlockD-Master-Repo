@@ -37,7 +37,6 @@ export async function initDb() {
     );
   `);
 
-  // ---- Feature 3: Bill Splitting tables ----
   await pool.query(`
     CREATE TABLE IF NOT EXISTS groups (
       id SERIAL PRIMARY KEY,
@@ -87,7 +86,21 @@ export async function initDb() {
       settled_at TIMESTAMP
     );
   `);
-  // ---- end Feature 3 tables ----
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS imported_transactions (
+      id SERIAL PRIMARY KEY,
+      source_file TEXT,
+      source_type TEXT NOT NULL,
+      merchant TEXT,
+      description TEXT,
+      amount BIGINT NOT NULL,
+      transaction_date DATE,
+      category TEXT,
+      is_recurring BOOLEAN DEFAULT FALSE,
+      created_at TIMESTAMP DEFAULT NOW()
+    );
+  `);
 
   const colCheck = await pool.query(`
     SELECT data_type FROM information_schema.columns
@@ -100,6 +113,12 @@ export async function initDb() {
   }
 
   await pool.query(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS category TEXT;`);
+  await pool.query(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS description TEXT;`);
+  await pool.query(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS merchant TEXT;`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_transactions_created_at ON transactions(created_at);`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category);`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_imports_merchant ON imported_transactions(merchant);`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_imports_date ON imported_transactions(transaction_date);`);
 
   const result = await pool.query('SELECT COUNT(*) FROM accounts');
   if (parseInt(result.rows[0].count) === 0) {

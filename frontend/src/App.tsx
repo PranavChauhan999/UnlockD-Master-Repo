@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
+import { PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 
 const API = 'http://localhost:3000/api';
 
 interface Account { id: number; name: string; balance: string; }
 interface Transaction {
   id: number; from_account_id: number; to_account_id: number;
-  amount: string; status: string; category: string | null; created_at: string;
+  amount: string; status: string; category: string | null;
+  description: string | null; merchant: string | null; created_at: string;
 }
 interface Budget {
   id: number; category: string; month: string;
@@ -27,6 +29,23 @@ interface Settlement {
 interface GroupDetail {
   group: Group; members: GroupMember[]; expenses: Expense[]; balances: Balance[]; settlements: Settlement[];
 }
+interface ImportedTransaction {
+  id: number; source_file: string; source_type: string; merchant: string | null;
+  description: string | null; amount: string; transaction_date: string | null;
+  category: string | null; is_recurring: boolean; created_at: string;
+}
+interface AnalyticsSummary {
+  byCategory: { category: string; total: string; count: string }[];
+  byMonth: { month: string; total: string }[];
+  topMerchants: { merchant: string; total: string; count: string }[];
+  recurring: ImportedTransaction[];
+}
+
+const CATEGORY_OPTIONS = [
+  'Uncategorized', 'Food & Dining', 'Transport', 'Shopping', 'Entertainment',
+  'Rent', 'Utilities', 'Healthcare', 'Education', 'Income',
+];
+const PIE_COLORS = ['#8b5cf6', '#a78bfa', '#6d28d9', '#c4b5fd', '#4c1d95', '#f0abfc', '#7c3aed', '#ddd6fe', '#5b21b6', '#e9d5ff'];
 
 function formatPaise(paise: string | number) {
   const rupees = Number(BigInt(paise)) / 100;
@@ -54,7 +73,7 @@ function App() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [budgets, setBudgets] = useState<Budget[]>([]);
-  const [form, setForm] = useState({ fromAccountId: '', toAccountId: '', amount: '', category: '' });
+  const [form, setForm] = useState({ fromAccountId: '', toAccountId: '', amount: '', category: '', description: '', merchant: '' });
   const [budgetForm, setBudgetForm] = useState({ category: '', limit: '' });
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -64,7 +83,13 @@ function App() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
 
-  // ---- Bill splitting state ----
+  const [txnFilters, setTxnFilters] = useState({
+    search: '', category: '', accountId: '', fromDate: '', toDate: '', minAmount: '', maxAmount: '',
+  });
+  const [editingTxnId, setEditingTxnId] = useState<number | null>(null);
+  const [editForm, setEditForm] = useState({ category: '', description: '', merchant: '' });
+  const [savingEdit, setSavingEdit] = useState(false);
+
   const [groups, setGroups] = useState<Group[]>([]);
   const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null);
   const [groupDetail, setGroupDetail] = useState<GroupDetail | null>(null);
@@ -77,18 +102,41 @@ function App() {
   const [addingExpense, setAddingExpense] = useState(false);
   const [settling, setSettling] = useState(false);
 
+  // ---- Import & Analytics state ----
+  const [importedTxns, setImportedTxns] = useState<ImportedTransaction[]>([]);
+  const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [detectingRecurring, setDetectingRecurring] = useState(false);
+
+  const buildTxnQuery = () => {
+    const params = new URLSearchParams();
+    if (txnFilters.search) params.set('search', txnFilters.search);
+    if (txnFilters.category) params.set('category', txnFilters.category);
+    if (txnFilters.accountId) params.set('accountId', txnFilters.accountId);
+    if (txnFilters.fromDate) params.set('fromDate', txnFilters.fromDate);
+    if (txnFilters.toDate) params.set('toDate', txnFilters.toDate);
+    if (txnFilters.minAmount) params.set('minAmount', String(rupeesToPaise(txnFilters.minAmount) ?? ''));
+    if (txnFilters.maxAmount) params.set('maxAmount', String(rupeesToPaise(txnFilters.maxAmount) ?? ''));
+    return params.toString();
+  };
+
   const loadData = async () => {
     try {
-      const [a, t, b, g] = await Promise.all([
+      const q = buildTxnQuery();
+      const [a, t, b, g, imp, sum] = await Promise.all([
         fetch(`${API}/accounts`).then(r => r.json()),
-        fetch(`${API}/transactions`).then(r => r.json()),
+        fetch(`${API}/transactions${q ? `?${q}` : ''}`).then(r => r.json()),
         fetch(`${API}/budgets`).then(r => r.json()),
         fetch(`${API}/groups`).then(r => r.json()),
+        fetch(`${API}/imports`).then(r => r.json()),
+        fetch(`${API}/analytics/summary`).then(r => r.json()),
       ]);
       setAccounts(a);
       setTransactions(t);
       setBudgets(b);
       setGroups(g);
+      setImportedTxns(imp);
+      setAnalytics(sum);
     } catch {
       setError('Could not reach the backend. Is it running?');
     } finally {
@@ -138,13 +186,15 @@ function App() {
           toAccountId: Number(form.toAccountId),
           amount: paiseAmount,
           category: form.category || null,
+          description: form.description || null,
+          merchant: form.merchant || null,
           idempotencyKey,
         }),
       });
       const data = await res.json();
       if (!res.ok) { setError(data.error || 'Transfer failed. Please try again.'); setShowConfirm(false); return; }
       setSuccess(`Transfer #${data.id} completed — ${formatPaise(data.amount)} sent successfully.`);
-      setForm({ fromAccountId: '', toAccountId: '', amount: '', category: '' });
+      setForm({ fromAccountId: '', toAccountId: '', amount: '', category: '', description: '', merchant: '' });
       setIdempotencyKey(crypto.randomUUID());
       setShowConfirm(false);
       await loadData();
@@ -180,7 +230,6 @@ function App() {
     }
   };
 
-  // ---- Bill splitting handlers ----
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -221,7 +270,7 @@ function App() {
         memberId: m.id,
         amount: rupeesToPaise(expenseForm.customSplits[m.id] || '0') ?? 0,
       }));
-      const total = splits.reduce((sum, s) => sum + s.amount, 0);
+      const total = splits.reduce((sum, sp) => sum + sp.amount, 0);
       if (total !== paise) {
         setError(`Custom splits total ${formatPaise(total)} but the expense is ${formatPaise(paise)}. They must match exactly.`);
         return;
@@ -283,6 +332,98 @@ function App() {
     }
   };
 
+  const startEditTxn = (t: Transaction) => {
+    setEditingTxnId(t.id);
+    setEditForm({ category: t.category || '', description: t.description || '', merchant: t.merchant || '' });
+  };
+
+  const saveEditTxn = async (id: number) => {
+    setSavingEdit(true);
+    setError('');
+    try {
+      const res = await fetch(`${API}/transactions/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(editForm),
+      });
+      const data = await res.json();
+      if (!res.ok) { setError(data.error || 'Could not save changes.'); return; }
+      setEditingTxnId(null);
+      await loadData();
+    } catch {
+      setError('Could not reach the backend.');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const exportCsv = () => {
+    const q = buildTxnQuery();
+    window.open(`${API}/transactions/export${q ? `?${q}` : ''}`, '_blank');
+  };
+
+  const applyFilters = () => { loadData(); };
+  const clearFilters = () => {
+    setTxnFilters({ search: '', category: '', accountId: '', fromDate: '', toDate: '', minAmount: '', maxAmount: '' });
+    setTimeout(loadData, 0);
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, type: 'csv' | 'pdf') => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingFile(true);
+    setError(''); setSuccess('');
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const res = await fetch(`${API}/imports/${type}`, { method: 'POST', body: formData });
+      const data = await res.json();
+      if (!res.ok) { setError(data.error || 'Import failed.'); return; }
+      setSuccess(`Imported ${data.imported} transactions from ${file.name}.`);
+      await loadData();
+    } catch {
+      setError('Could not reach the backend.');
+    } finally {
+      setUploadingFile(false);
+      e.target.value = '';
+    }
+  };
+
+  const updateImportCategory = async (id: number, category: string) => {
+    try {
+      await fetch(`${API}/imports/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ category }),
+      });
+      await loadData();
+    } catch {
+      setError('Could not update category.');
+    }
+  };
+
+  const runRecurringDetection = async () => {
+    setDetectingRecurring(true);
+    setError('');
+    try {
+      await fetch(`${API}/imports/detect-recurring`, { method: 'POST' });
+      await loadData();
+    } catch {
+      setError('Could not run recurring detection.');
+    } finally {
+      setDetectingRecurring(false);
+    }
+  };
+
+  const deleteImport = async (id: number) => {
+    try {
+      await fetch(`${API}/imports/${id}`, { method: 'DELETE' });
+      await loadData();
+    } catch {
+      setError('Could not delete import row.');
+    }
+  };
+
   const todaysTx = transactions.filter(t => isToday(t.created_at));
   const successfulTx = transactions.filter(t => t.status === 'completed');
   const totalLiquidity = accounts.reduce((sum, a) => sum + Number(BigInt(a.balance)), 0);
@@ -294,6 +435,9 @@ function App() {
     status === 'exceeded' ? 'rgba(248,113,113,0.15)' : status === 'warning' ? 'rgba(251,191,36,0.15)' : 'rgba(74,222,128,0.15)';
 
   const memberName = (id: number) => groupDetail?.members.find(m => m.id === id)?.name || `#${id}`;
+
+  const pieData = (analytics?.byCategory || []).map(c => ({ name: c.category, value: Number(c.total) / 100 }));
+  const barData = (analytics?.byMonth || []).map(m => ({ month: m.month, total: Number(m.total) / 100 }));
 
   return (
     <div style={s.page}>
@@ -308,7 +452,9 @@ function App() {
         .modalOverlay { animation: fadeIn 0.15s ease; }
         @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
         select { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 12px 14px; color: #f5f5f7; font-size: 14px; outline: none; }
+        input[type="date"] { color-scheme: dark; }
         .groupPill { cursor: pointer; }
+        .uploadLabel:hover { filter: brightness(1.1); }
       `}</style>
 
       <div style={s.container}>
@@ -317,7 +463,7 @@ function App() {
             <div style={s.logoIcon}>₹</div>
             <span style={s.brand}>Ledger</span>
           </div>
-          <span style={s.badge}>Round 1 · Transactions + Budgeting + Splitting</span>
+          <span style={s.badge}>Round 1 · Full Suite</span>
         </header>
 
         {error && <div style={s.alertError}>⚠ {error}</div>}
@@ -422,6 +568,16 @@ function App() {
                   <input style={s.input} placeholder="e.g. Groceries" value={form.category}
                     onChange={e => setForm({ ...form, category: e.target.value })} />
                 </div>
+                <div style={s.field}>
+                  <label style={s.label}>Description (optional)</label>
+                  <input style={s.input} placeholder="e.g. Rent payment" value={form.description}
+                    onChange={e => setForm({ ...form, description: e.target.value })} />
+                </div>
+                <div style={s.field}>
+                  <label style={s.label}>Merchant (optional)</label>
+                  <input style={s.input} placeholder="e.g. Landlord" value={form.merchant}
+                    onChange={e => setForm({ ...form, merchant: e.target.value })} />
+                </div>
                 <button type="submit" style={s.button}>Review Transfer</button>
               </form>
               {sameAccountWarning && <div style={s.inlineWarning}>⚠ Cannot transfer to the same account.</div>}
@@ -483,7 +639,6 @@ function App() {
               )}
             </section>
 
-            {/* ---------------- BILL SPLITTING ---------------- */}
             <section style={s.card}>
               <h2 style={s.sectionTitle}>Bill Splitting</h2>
               <p style={s.subtext}>Create a group, log shared expenses (equal or custom split), and settle up with the minimum number of payments.</p>
@@ -533,7 +688,6 @@ function App() {
                     </span>
                   </div>
 
-                  {/* Balances */}
                   <div style={s.balanceGrid}>
                     {groupDetail.balances.map(b => {
                       const bal = BigInt(b.balance);
@@ -553,7 +707,6 @@ function App() {
                     })}
                   </div>
 
-                  {/* Add expense */}
                   <h4 style={s.subSectionTitle}>Add Expense</h4>
                   <form onSubmit={handleAddExpense} style={{ ...s.form, marginBottom: 12 }}>
                     <div style={{ ...s.field, flex: '2 1 200px' }}>
@@ -610,7 +763,6 @@ function App() {
                     </div>
                   )}
 
-                  {/* Expense history */}
                   <h4 style={s.subSectionTitle}>Expenses</h4>
                   {groupDetail.expenses.length === 0 ? (
                     <div style={s.emptyText}>No expenses logged yet.</div>
@@ -638,7 +790,6 @@ function App() {
                     </div>
                   )}
 
-                  {/* Settle up */}
                   <div style={s.settleHeaderRow}>
                     <h4 style={s.subSectionTitle}>Settlements</h4>
                     <button onClick={handleSettleUp} disabled={settling} style={s.buttonSecondaryAccent}>
@@ -684,33 +835,221 @@ function App() {
                 </div>
               )}
             </section>
-            {/* -------------- END BILL SPLITTING -------------- */}
 
-            <section>
-              <h2 style={s.sectionTitle}>Transaction History</h2>
-              {transactions.length === 0 ? (
-                <div style={s.emptyText}>No transactions yet.</div>
+            {/* ---------------- IMPORT & ANALYTICS ---------------- */}
+            <section style={s.card}>
+              <h2 style={s.sectionTitle}>Import & Analytics</h2>
+              <p style={s.subtext}>Upload a bank statement (CSV or PDF) to auto-categorize transactions, visualize spending, and spot recurring expenses.</p>
+
+              <div style={s.uploadRow}>
+                <label className="uploadLabel" style={s.uploadButton}>
+                  {uploadingFile ? 'Uploading…' : '📊 Upload CSV'}
+                  <input type="file" accept=".csv" style={{ display: 'none' }} disabled={uploadingFile}
+                    onChange={e => handleFileUpload(e, 'csv')} />
+                </label>
+                <label className="uploadLabel" style={s.uploadButton}>
+                  {uploadingFile ? 'Uploading…' : '📄 Upload PDF'}
+                  <input type="file" accept=".pdf" style={{ display: 'none' }} disabled={uploadingFile}
+                    onChange={e => handleFileUpload(e, 'pdf')} />
+                </label>
+                <button onClick={runRecurringDetection} disabled={detectingRecurring} style={s.buttonSecondaryAccent}>
+                  {detectingRecurring ? 'Scanning…' : '🔁 Detect Recurring'}
+                </button>
+              </div>
+
+              {analytics && pieData.length > 0 && (
+                <div style={s.analyticsGrid}>
+                  <div style={s.chartBox}>
+                    <div style={s.subSectionTitle}>Spending by Category</div>
+                    <ResponsiveContainer width="100%" height={240}>
+                      <PieChart>
+                        <Pie data={pieData} dataKey="value" nameKey="name" cx="50%" cy="50%" outerRadius={80}
+                          label={(entry: any) => entry.name}>
+                          {pieData.map((_, i) => (
+                            <Cell key={i} fill={PIE_COLORS[i % PIE_COLORS.length]} />
+                          ))}
+                        </Pie>
+                        <Tooltip
+                          formatter={(v: number) => formatPaise(Math.round(v * 100))}
+                          contentStyle={{ background: '#16161d', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 8, color: '#f5f5f7' }}
+                        />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  </div>
+
+                  <div style={s.chartBox}>
+                    <div style={s.subSectionTitle}>Spending by Month</div>
+                    <ResponsiveContainer width="100%" height={240}>
+                      <BarChart data={barData}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
+                        <XAxis dataKey="month" stroke="#a1a1aa" fontSize={11} />
+                        <YAxis stroke="#a1a1aa" fontSize={11} />
+                        <Tooltip
+                          formatter={(v: number) => formatPaise(Math.round(v * 100))}
+                          contentStyle={{ background: '#16161d', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 8, color: '#f5f5f7' }}
+                        />
+                        <Bar dataKey="total" fill="#8b5cf6" radius={[6, 6, 0, 0]} />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+              )}
+
+              {analytics && analytics.recurring.length > 0 && (
+                <>
+                  <h4 style={s.subSectionTitle}>Recurring Expenses</h4>
+                  <div style={s.list}>
+                    {analytics.recurring.map(r => (
+                      <div key={r.id} className="row" style={s.row}>
+                        <div style={s.rowLeft}>
+                          <div style={s.rowIcon}>🔁</div>
+                          <div>
+                            <div style={s.rowFlow}>
+                              {r.merchant || 'Unknown merchant'}
+                              <span style={s.categoryTag}>{r.category}</span>
+                            </div>
+                            <div style={s.rowDate}>
+                              {r.transaction_date ? new Date(r.transaction_date).toLocaleDateString('en-IN') : 'No date'}
+                            </div>
+                          </div>
+                        </div>
+                        <div style={s.rowRight}>
+                          <div style={s.rowAmount}>{formatPaise(r.amount)}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              <h4 style={s.subSectionTitle}>Imported Transactions</h4>
+              {importedTxns.length === 0 ? (
+                <div style={s.emptyText}>No imports yet — upload a CSV or PDF statement above.</div>
               ) : (
                 <div style={s.list}>
-                  {transactions.map(t => (
+                  {importedTxns.map(t => (
                     <div key={t.id} className="row" style={s.row}>
                       <div style={s.rowLeft}>
-                        <div style={s.rowIcon}>↔</div>
+                        <div style={s.rowIcon}>{t.source_type === 'pdf' ? '📄' : '📊'}</div>
                         <div>
                           <div style={s.rowFlow}>
-                            <span style={s.txnIdBadge}>TXN #{t.id}</span>
-                            #{t.from_account_id} → #{t.to_account_id}
-                            {t.category && <span style={s.categoryTag}>{t.category}</span>}
+                            {t.merchant || t.description || 'Unknown'}
+                            {t.is_recurring && <span style={s.recurringTag}>Recurring</span>}
                           </div>
                           <div style={s.rowDate}>
-                            {new Date(t.created_at).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
+                            {t.transaction_date ? new Date(t.transaction_date).toLocaleDateString('en-IN') : 'No date'}
                           </div>
                         </div>
                       </div>
                       <div style={s.rowRight}>
                         <div style={s.rowAmount}>{formatPaise(t.amount)}</div>
-                        <span style={s.statusBadge}>{t.status}</span>
+                        <select value={t.category || 'Uncategorized'} onChange={e => updateImportCategory(t.id, e.target.value)}>
+                          {CATEGORY_OPTIONS.map(c => <option key={c} value={c}>{c}</option>)}
+                        </select>
+                        <button onClick={() => deleteImport(t.id)} style={s.editButton}>Delete</button>
                       </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+            {/* -------------- END IMPORT & ANALYTICS -------------- */}
+
+            <section style={s.card}>
+              <div style={s.settleHeaderRow}>
+                <h2 style={{ ...s.sectionTitle, marginBottom: 0 }}>Transaction History</h2>
+                <button onClick={exportCsv} style={s.buttonSecondaryAccent}>Export CSV</button>
+              </div>
+              <p style={s.subtext}>Search by description or merchant, filter by date, category, amount, or account.</p>
+
+              <div style={s.filterBar}>
+                <div style={s.field}>
+                  <label style={s.label}>Search</label>
+                  <input style={s.input} placeholder="Description or merchant" value={txnFilters.search}
+                    onChange={e => setTxnFilters({ ...txnFilters, search: e.target.value })} />
+                </div>
+                <div style={s.field}>
+                  <label style={s.label}>Category</label>
+                  <input style={s.input} placeholder="e.g. Groceries" value={txnFilters.category}
+                    onChange={e => setTxnFilters({ ...txnFilters, category: e.target.value })} />
+                </div>
+                <div style={s.field}>
+                  <label style={s.label}>Account ID</label>
+                  <input style={s.input} placeholder="Any" value={txnFilters.accountId}
+                    onChange={e => setTxnFilters({ ...txnFilters, accountId: e.target.value })} />
+                </div>
+                <div style={s.field}>
+                  <label style={s.label}>From Date</label>
+                  <input type="date" style={s.input} value={txnFilters.fromDate}
+                    onChange={e => setTxnFilters({ ...txnFilters, fromDate: e.target.value })} />
+                </div>
+                <div style={s.field}>
+                  <label style={s.label}>To Date</label>
+                  <input type="date" style={s.input} value={txnFilters.toDate}
+                    onChange={e => setTxnFilters({ ...txnFilters, toDate: e.target.value })} />
+                </div>
+                <div style={s.field}>
+                  <label style={s.label}>Min Amount</label>
+                  <input style={s.input} placeholder="₹ 0.00" value={txnFilters.minAmount}
+                    onChange={e => setTxnFilters({ ...txnFilters, minAmount: e.target.value })} />
+                </div>
+                <div style={s.field}>
+                  <label style={s.label}>Max Amount</label>
+                  <input style={s.input} placeholder="₹ 0.00" value={txnFilters.maxAmount}
+                    onChange={e => setTxnFilters({ ...txnFilters, maxAmount: e.target.value })} />
+                </div>
+                <button onClick={applyFilters} style={s.button}>Apply</button>
+                <button onClick={clearFilters} style={s.buttonSecondary}>Clear</button>
+              </div>
+
+              {transactions.length === 0 ? (
+                <div style={s.emptyText}>No transactions match these filters.</div>
+              ) : (
+                <div style={s.list}>
+                  {transactions.map(t => (
+                    <div key={t.id} className="row" style={s.row}>
+                      {editingTxnId === t.id ? (
+                        <div style={s.editRow}>
+                          <input style={s.input} placeholder="Category" value={editForm.category}
+                            onChange={e => setEditForm({ ...editForm, category: e.target.value })} />
+                          <input style={s.input} placeholder="Description" value={editForm.description}
+                            onChange={e => setEditForm({ ...editForm, description: e.target.value })} />
+                          <input style={s.input} placeholder="Merchant" value={editForm.merchant}
+                            onChange={e => setEditForm({ ...editForm, merchant: e.target.value })} />
+                          <div style={{ display: 'flex', gap: 8 }}>
+                            <button onClick={() => saveEditTxn(t.id)} disabled={savingEdit} style={s.button}>
+                              {savingEdit ? 'Saving…' : 'Save'}
+                            </button>
+                            <button onClick={() => setEditingTxnId(null)} style={s.buttonSecondary}>Cancel</button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div style={s.rowLeft}>
+                            <div style={s.rowIcon}>↔</div>
+                            <div>
+                              <div style={s.rowFlow}>
+                                <span style={s.txnIdBadge}>TXN #{t.id}</span>
+                                #{t.from_account_id} → #{t.to_account_id}
+                                {t.category && <span style={s.categoryTag}>{t.category}</span>}
+                              </div>
+                              {(t.description || t.merchant) && (
+                                <div style={s.rowMeta}>
+                                  {t.description}{t.description && t.merchant ? ' · ' : ''}{t.merchant}
+                                </div>
+                              )}
+                              <div style={s.rowDate}>
+                                {new Date(t.created_at).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
+                              </div>
+                            </div>
+                          </div>
+                          <div style={s.rowRight}>
+                            <div style={s.rowAmount}>{formatPaise(t.amount)}</div>
+                            <span style={s.statusBadge}>{t.status}</span>
+                            <button onClick={() => startEditTxn(t)} style={s.editButton}>Edit</button>
+                          </div>
+                        </>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -728,6 +1067,8 @@ function App() {
             <div style={s.modalRow}><span style={s.modalLabel}>To</span><span style={s.modalValue}>{toAccount ? `${toAccount.name} (#${toAccount.id})` : `Account #${form.toAccountId}`}</span></div>
             <div style={s.modalRow}><span style={s.modalLabel}>Amount</span><span style={s.modalValue}>{paiseAmount ? formatPaise(paiseAmount) : '—'}</span></div>
             {form.category && <div style={s.modalRow}><span style={s.modalLabel}>Category</span><span style={s.modalValue}>{form.category}</span></div>}
+            {form.description && <div style={s.modalRow}><span style={s.modalLabel}>Description</span><span style={s.modalValue}>{form.description}</span></div>}
+            {form.merchant && <div style={s.modalRow}><span style={s.modalLabel}>Merchant</span><span style={s.modalValue}>{form.merchant}</span></div>}
             <div style={s.modalDivider} />
             <div style={s.modalRow}><span style={s.modalLabel}>Balance before</span><span style={s.modalValue}>{formatPaise(fromAccount.balance)}</span></div>
             <div style={s.modalRow}>
@@ -827,7 +1168,6 @@ const s: Record<string, React.CSSProperties> = {
   modalValue: { fontWeight: 600 },
   modalDivider: { height: 1, background: 'rgba(255,255,255,0.08)', margin: '12px 0' },
   modalActions: { display: 'flex', gap: 10, marginTop: 24 },
-  // Bill splitting specific
   groupPills: { display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 8 },
   groupPill: { background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 999, padding: '8px 16px', fontSize: 13, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 },
   groupPillActive: { background: 'rgba(139,92,246,0.2)', border: '1px solid rgba(139,92,246,0.5)', color: '#c4b5fd' },
@@ -844,6 +1184,15 @@ const s: Record<string, React.CSSProperties> = {
   customSplitGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(140px,1fr))', gap: 12 },
   settleHeaderRow: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 24, marginBottom: 4 },
   settlementToggle: { border: 'none', borderRadius: 8, padding: '4px 10px', fontSize: 11, fontWeight: 700, cursor: 'pointer', height: 'auto' },
+  filterBar: { display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: 20, paddingBottom: 20, borderBottom: '1px solid rgba(255,255,255,0.08)' },
+  editRow: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', width: '100%' },
+  editButton: { background: 'rgba(255,255,255,0.06)', color: '#c4b5fd', border: '1px solid rgba(255,255,255,0.12)', borderRadius: 8, padding: '4px 12px', fontSize: 11, fontWeight: 700, cursor: 'pointer', height: 'auto' },
+  rowMeta: { fontSize: 12, color: '#a1a1aa', marginTop: 2 },
+  uploadRow: { display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 24 },
+  uploadButton: { background: 'rgba(139,92,246,0.15)', color: '#c4b5fd', border: '1px solid rgba(139,92,246,0.3)', borderRadius: 12, padding: '13px 22px', fontSize: 14, fontWeight: 700, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', transition: 'all 0.15s ease' },
+  analyticsGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(280px,1fr))', gap: 20, marginBottom: 24 },
+  chartBox: { background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: 16, padding: 16 },
+  recurringTag: { marginLeft: 10, fontSize: 11, color: '#fbbf24', background: 'rgba(251,191,36,0.12)', padding: '2px 8px', borderRadius: 6 },
 };
 
 export default App;

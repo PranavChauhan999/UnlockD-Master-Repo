@@ -5,6 +5,8 @@ import { initDb, pool } from './db';
 import transactionsRouter from './routes/transactions';
 import budgetsRouter from './routes/budgets';
 import groupsRouter from './routes/groups';
+import importsRouter from './routes/imports';
+import analyticsRouter from './routes/analytics';
 
 dotenv.config();
 const app = express();
@@ -21,6 +23,8 @@ app.get('/api/accounts', async (_req, res) => {
 app.use('/api/transactions', transactionsRouter);
 app.use('/api/budgets', budgetsRouter);
 app.use('/api/groups', groupsRouter);
+app.use('/api/imports', importsRouter);
+app.use('/api/analytics', analyticsRouter);
 
 const PORT = process.env.PORT || 3000;
 initDb()
