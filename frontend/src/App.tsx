@@ -12,6 +12,21 @@ interface Budget {
   limit: string; spent: string; remaining: string;
   percentUsed: number; status: 'ok' | 'warning' | 'exceeded';
 }
+interface GroupMember { id: number; group_id: number; name: string; }
+interface Group { id: number; name: string; created_at: string; members: GroupMember[]; }
+interface ExpenseSplit { id?: number; expense_id?: number; memberId?: number; member_id?: number; amount_owed?: number; amount?: number; }
+interface Expense {
+  id: number; group_id: number; description: string; amount: string;
+  paid_by: number; split_type: string; created_at: string; splits: ExpenseSplit[];
+}
+interface Balance { memberId: number; name: string; balance: string; }
+interface Settlement {
+  id: number; group_id: number; from_member_id: number; to_member_id: number;
+  amount: string; status: 'pending' | 'paid'; created_at: string; settled_at: string | null;
+}
+interface GroupDetail {
+  group: Group; members: GroupMember[]; expenses: Expense[]; balances: Balance[]; settlements: Settlement[];
+}
 
 function formatPaise(paise: string | number) {
   const rupees = Number(BigInt(paise)) / 100;
@@ -47,19 +62,33 @@ function App() {
   const [submitting, setSubmitting] = useState(false);
   const [savingBudget, setSavingBudget] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
-
   const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
+
+  // ---- Bill splitting state ----
+  const [groups, setGroups] = useState<Group[]>([]);
+  const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null);
+  const [groupDetail, setGroupDetail] = useState<GroupDetail | null>(null);
+  const [groupForm, setGroupForm] = useState({ name: '', membersText: '' });
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [expenseForm, setExpenseForm] = useState({
+    description: '', amount: '', paidBy: '', splitType: 'equal' as 'equal' | 'custom',
+    customSplits: {} as Record<number, string>,
+  });
+  const [addingExpense, setAddingExpense] = useState(false);
+  const [settling, setSettling] = useState(false);
 
   const loadData = async () => {
     try {
-      const [a, t, b] = await Promise.all([
+      const [a, t, b, g] = await Promise.all([
         fetch(`${API}/accounts`).then(r => r.json()),
         fetch(`${API}/transactions`).then(r => r.json()),
         fetch(`${API}/budgets`).then(r => r.json()),
+        fetch(`${API}/groups`).then(r => r.json()),
       ]);
       setAccounts(a);
       setTransactions(t);
       setBudgets(b);
+      setGroups(g);
     } catch {
       setError('Could not reach the backend. Is it running?');
     } finally {
@@ -67,7 +96,21 @@ function App() {
     }
   };
 
+  const loadGroupDetail = async (groupId: number) => {
+    try {
+      const res = await fetch(`${API}/groups/${groupId}`);
+      const data = await res.json();
+      if (res.ok) setGroupDetail(data);
+    } catch {
+      setError('Could not load group details.');
+    }
+  };
+
   useEffect(() => { loadData(); }, []);
+  useEffect(() => {
+    if (selectedGroupId !== null) loadGroupDetail(selectedGroupId);
+    else setGroupDetail(null);
+  }, [selectedGroupId]);
 
   const sameAccountWarning = form.fromAccountId && form.toAccountId && form.fromAccountId === form.toAccountId;
   const paiseAmount = useMemo(() => rupeesToPaise(form.amount), [form.amount]);
@@ -99,11 +142,7 @@ function App() {
         }),
       });
       const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Transfer failed. Please try again.');
-        setShowConfirm(false);
-        return;
-      }
+      if (!res.ok) { setError(data.error || 'Transfer failed. Please try again.'); setShowConfirm(false); return; }
       setSuccess(`Transfer #${data.id} completed — ${formatPaise(data.amount)} sent successfully.`);
       setForm({ fromAccountId: '', toAccountId: '', amount: '', category: '' });
       setIdempotencyKey(crypto.randomUUID());
@@ -141,6 +180,109 @@ function App() {
     }
   };
 
+  // ---- Bill splitting handlers ----
+  const handleCreateGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    const members = groupForm.membersText.split(',').map(m => m.trim()).filter(Boolean);
+    if (!groupForm.name.trim()) { setError('Enter a group name.'); return; }
+    if (members.length < 2) { setError('Enter at least 2 member names, comma-separated.'); return; }
+    setCreatingGroup(true);
+    try {
+      const res = await fetch(`${API}/groups`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: groupForm.name.trim(), members }),
+      });
+      const data = await res.json();
+      if (!res.ok) { setError(data.error || 'Could not create group.'); return; }
+      setGroupForm({ name: '', membersText: '' });
+      await loadData();
+      setSelectedGroupId(data.id);
+    } catch {
+      setError('Could not reach the backend.');
+    } finally {
+      setCreatingGroup(false);
+    }
+  };
+
+  const handleAddExpense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    if (!groupDetail) return;
+    const paise = rupeesToPaise(expenseForm.amount);
+    if (!expenseForm.description.trim()) { setError('Enter an expense description.'); return; }
+    if (!paise) { setError('Enter a valid amount greater than ₹0.'); return; }
+    if (!expenseForm.paidBy) { setError('Select who paid.'); return; }
+
+    let splits: { memberId: number; amount: number }[] | undefined;
+    if (expenseForm.splitType === 'custom') {
+      splits = groupDetail.members.map(m => ({
+        memberId: m.id,
+        amount: rupeesToPaise(expenseForm.customSplits[m.id] || '0') ?? 0,
+      }));
+      const total = splits.reduce((sum, s) => sum + s.amount, 0);
+      if (total !== paise) {
+        setError(`Custom splits total ${formatPaise(total)} but the expense is ${formatPaise(paise)}. They must match exactly.`);
+        return;
+      }
+    }
+
+    setAddingExpense(true);
+    try {
+      const res = await fetch(`${API}/groups/${groupDetail.group.id}/expenses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          description: expenseForm.description.trim(),
+          amount: paise,
+          paidBy: Number(expenseForm.paidBy),
+          splitType: expenseForm.splitType,
+          splits,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) { setError(data.error || 'Could not add expense.'); return; }
+      setExpenseForm({ description: '', amount: '', paidBy: '', splitType: 'equal', customSplits: {} });
+      await loadGroupDetail(groupDetail.group.id);
+    } catch {
+      setError('Could not reach the backend.');
+    } finally {
+      setAddingExpense(false);
+    }
+  };
+
+  const handleSettleUp = async () => {
+    if (!groupDetail) return;
+    setError('');
+    setSettling(true);
+    try {
+      const res = await fetch(`${API}/groups/${groupDetail.group.id}/settle`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) { setError(data.error || 'Could not generate settlements.'); return; }
+      await loadGroupDetail(groupDetail.group.id);
+    } catch {
+      setError('Could not reach the backend.');
+    } finally {
+      setSettling(false);
+    }
+  };
+
+  const toggleSettlementStatus = async (settlement: Settlement) => {
+    if (!groupDetail) return;
+    const newStatus = settlement.status === 'paid' ? 'pending' : 'paid';
+    try {
+      const res = await fetch(`${API}/groups/settlements/${settlement.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: newStatus }),
+      });
+      if (res.ok) await loadGroupDetail(groupDetail.group.id);
+    } catch {
+      setError('Could not update settlement status.');
+    }
+  };
+
   const todaysTx = transactions.filter(t => isToday(t.created_at));
   const successfulTx = transactions.filter(t => t.status === 'completed');
   const totalLiquidity = accounts.reduce((sum, a) => sum + Number(BigInt(a.balance)), 0);
@@ -151,18 +293,22 @@ function App() {
   const statusBg = (status: string) =>
     status === 'exceeded' ? 'rgba(248,113,113,0.15)' : status === 'warning' ? 'rgba(251,191,36,0.15)' : 'rgba(74,222,128,0.15)';
 
+  const memberName = (id: number) => groupDetail?.members.find(m => m.id === id)?.name || `#${id}`;
+
   return (
     <div style={s.page}>
       <style>{`
         * { box-sizing: border-box; }
         body { margin: 0; }
-        input::placeholder { color: #6b6b76; }
-        input:focus { border-color: #8b5cf6 !important; box-shadow: 0 0 0 3px rgba(139,92,246,0.15); }
+        input::placeholder, textarea::placeholder { color: #6b6b76; }
+        input:focus, select:focus, textarea:focus { border-color: #8b5cf6 !important; box-shadow: 0 0 0 3px rgba(139,92,246,0.15); }
         button:hover:not(:disabled) { filter: brightness(1.1); transform: translateY(-1px); }
         button:active:not(:disabled) { transform: translateY(0); }
         .row:hover { background: rgba(255,255,255,0.05) !important; }
         .modalOverlay { animation: fadeIn 0.15s ease; }
         @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+        select { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 12px 14px; color: #f5f5f7; font-size: 14px; outline: none; }
+        .groupPill { cursor: pointer; }
       `}</style>
 
       <div style={s.container}>
@@ -171,7 +317,7 @@ function App() {
             <div style={s.logoIcon}>₹</div>
             <span style={s.brand}>Ledger</span>
           </div>
-          <span style={s.badge}>Round 1 · Transactions + Budgeting</span>
+          <span style={s.badge}>Round 1 · Transactions + Budgeting + Splitting</span>
         </header>
 
         {error && <div style={s.alertError}>⚠ {error}</div>}
@@ -278,9 +424,7 @@ function App() {
                 </div>
                 <button type="submit" style={s.button}>Review Transfer</button>
               </form>
-              {sameAccountWarning && (
-                <div style={s.inlineWarning}>⚠ Cannot transfer to the same account.</div>
-              )}
+              {sameAccountWarning && <div style={s.inlineWarning}>⚠ Cannot transfer to the same account.</div>}
             </section>
 
             <section style={s.card}>
@@ -323,11 +467,7 @@ function App() {
                         <span style={s.budgetOfLimit}> of {formatPaise(b.limit)}</span>
                       </div>
                       <div style={s.progressTrack}>
-                        <div style={{
-                          ...s.progressFill,
-                          width: `${Math.min(b.percentUsed, 100)}%`,
-                          background: statusColor(b.status),
-                        }} />
+                        <div style={{ ...s.progressFill, width: `${Math.min(b.percentUsed, 100)}%`, background: statusColor(b.status) }} />
                       </div>
                       <div style={s.budgetFooter}>
                         <span>{b.percentUsed.toFixed(1)}% used</span>
@@ -342,6 +482,209 @@ function App() {
                 </div>
               )}
             </section>
+
+            {/* ---------------- BILL SPLITTING ---------------- */}
+            <section style={s.card}>
+              <h2 style={s.sectionTitle}>Bill Splitting</h2>
+              <p style={s.subtext}>Create a group, log shared expenses (equal or custom split), and settle up with the minimum number of payments.</p>
+
+              <form onSubmit={handleCreateGroup} style={{ ...s.form, marginBottom: 20 }}>
+                <div style={s.field}>
+                  <label style={s.label}>Group Name</label>
+                  <input style={s.input} placeholder="e.g. Goa Trip" value={groupForm.name}
+                    onChange={e => setGroupForm({ ...groupForm, name: e.target.value })} required />
+                </div>
+                <div style={{ ...s.field, flex: '2 1 260px' }}>
+                  <label style={s.label}>Members (comma-separated)</label>
+                  <input style={s.input} placeholder="e.g. Aditi, Rahul, Meera" value={groupForm.membersText}
+                    onChange={e => setGroupForm({ ...groupForm, membersText: e.target.value })} required />
+                </div>
+                <button type="submit" disabled={creatingGroup} style={s.buttonSecondaryAccent}>
+                  {creatingGroup ? 'Creating…' : 'Create Group'}
+                </button>
+              </form>
+
+              {groups.length === 0 ? (
+                <div style={s.emptyText}>No groups yet — create one above.</div>
+              ) : (
+                <div style={s.groupPills}>
+                  {groups.map(g => (
+                    <div
+                      key={g.id}
+                      className="groupPill"
+                      onClick={() => setSelectedGroupId(g.id === selectedGroupId ? null : g.id)}
+                      style={{
+                        ...s.groupPill,
+                        ...(g.id === selectedGroupId ? s.groupPillActive : {}),
+                      }}
+                    >
+                      {g.name} <span style={s.groupPillCount}>{g.members.length} members</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {groupDetail && (
+                <div style={s.groupDetailBox}>
+                  <div style={s.groupDetailHeader}>
+                    <h3 style={s.groupDetailTitle}>{groupDetail.group.name}</h3>
+                    <span style={s.groupMembersList}>
+                      {groupDetail.members.map(m => m.name).join(' · ')}
+                    </span>
+                  </div>
+
+                  {/* Balances */}
+                  <div style={s.balanceGrid}>
+                    {groupDetail.balances.map(b => {
+                      const bal = BigInt(b.balance);
+                      const isPositive = bal > 0n;
+                      const isZero = bal === 0n;
+                      return (
+                        <div key={b.memberId} style={s.balanceCard}>
+                          <div style={s.balanceName}>{b.name}</div>
+                          <div style={{
+                            ...s.balanceAmount,
+                            color: isZero ? '#a1a1aa' : isPositive ? '#4ade80' : '#f87171',
+                          }}>
+                            {isZero ? 'Settled up' : isPositive ? `is owed ${formatPaise(bal.toString())}` : `owes ${formatPaise((-bal).toString())}`}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Add expense */}
+                  <h4 style={s.subSectionTitle}>Add Expense</h4>
+                  <form onSubmit={handleAddExpense} style={{ ...s.form, marginBottom: 12 }}>
+                    <div style={{ ...s.field, flex: '2 1 200px' }}>
+                      <label style={s.label}>Description</label>
+                      <input style={s.input} placeholder="e.g. Dinner at Beach Shack" value={expenseForm.description}
+                        onChange={e => setExpenseForm({ ...expenseForm, description: e.target.value })} required />
+                    </div>
+                    <div style={s.field}>
+                      <label style={s.label}>Amount</label>
+                      <input style={s.input} placeholder="₹ 0.00" value={expenseForm.amount}
+                        onChange={e => setExpenseForm({ ...expenseForm, amount: e.target.value })} required />
+                    </div>
+                    <div style={s.field}>
+                      <label style={s.label}>Paid By</label>
+                      <select value={expenseForm.paidBy} onChange={e => setExpenseForm({ ...expenseForm, paidBy: e.target.value })} required>
+                        <option value="">Select member</option>
+                        {groupDetail.members.map(m => (
+                          <option key={m.id} value={m.id}>{m.name}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div style={s.field}>
+                      <label style={s.label}>Split Type</label>
+                      <select value={expenseForm.splitType}
+                        onChange={e => setExpenseForm({ ...expenseForm, splitType: e.target.value as 'equal' | 'custom' })}>
+                        <option value="equal">Equal</option>
+                        <option value="custom">Custom</option>
+                      </select>
+                    </div>
+                    <button type="submit" disabled={addingExpense} style={s.button}>
+                      {addingExpense ? 'Adding…' : 'Add Expense'}
+                    </button>
+                  </form>
+
+                  {expenseForm.splitType === 'custom' && (
+                    <div style={s.customSplitBox}>
+                      <div style={s.subtext}>Enter each member's exact share (must sum to the total amount):</div>
+                      <div style={s.customSplitGrid}>
+                        {groupDetail.members.map(m => (
+                          <div key={m.id} style={s.field}>
+                            <label style={s.label}>{m.name}</label>
+                            <input
+                              style={s.input}
+                              placeholder="₹ 0.00"
+                              value={expenseForm.customSplits[m.id] || ''}
+                              onChange={e => setExpenseForm({
+                                ...expenseForm,
+                                customSplits: { ...expenseForm.customSplits, [m.id]: e.target.value },
+                              })}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Expense history */}
+                  <h4 style={s.subSectionTitle}>Expenses</h4>
+                  {groupDetail.expenses.length === 0 ? (
+                    <div style={s.emptyText}>No expenses logged yet.</div>
+                  ) : (
+                    <div style={s.list}>
+                      {groupDetail.expenses.map(exp => (
+                        <div key={exp.id} className="row" style={s.row}>
+                          <div style={s.rowLeft}>
+                            <div style={s.rowIcon}>🧾</div>
+                            <div>
+                              <div style={s.rowFlow}>
+                                {exp.description}
+                                <span style={s.categoryTag}>{exp.split_type}</span>
+                              </div>
+                              <div style={s.rowDate}>
+                                Paid by {memberName(exp.paid_by)} · {new Date(exp.created_at).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
+                              </div>
+                            </div>
+                          </div>
+                          <div style={s.rowRight}>
+                            <div style={s.rowAmount}>{formatPaise(exp.amount)}</div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Settle up */}
+                  <div style={s.settleHeaderRow}>
+                    <h4 style={s.subSectionTitle}>Settlements</h4>
+                    <button onClick={handleSettleUp} disabled={settling} style={s.buttonSecondaryAccent}>
+                      {settling ? 'Calculating…' : 'Settle Up'}
+                    </button>
+                  </div>
+                  <p style={s.subtext}>Generates the minimum number of payments needed to clear all balances.</p>
+
+                  {groupDetail.settlements.length === 0 ? (
+                    <div style={s.emptyText}>No settlements generated yet — click "Settle Up" above.</div>
+                  ) : (
+                    <div style={s.list}>
+                      {groupDetail.settlements.map(st => (
+                        <div key={st.id} className="row" style={s.row}>
+                          <div style={s.rowLeft}>
+                            <div style={s.rowIcon}>→</div>
+                            <div>
+                              <div style={s.rowFlow}>
+                                {memberName(st.from_member_id)} pays {memberName(st.to_member_id)}
+                              </div>
+                              <div style={s.rowDate}>
+                                {st.settled_at ? `Settled ${new Date(st.settled_at).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}` : 'Not yet settled'}
+                              </div>
+                            </div>
+                          </div>
+                          <div style={s.rowRight}>
+                            <div style={s.rowAmount}>{formatPaise(st.amount)}</div>
+                            <button
+                              onClick={() => toggleSettlementStatus(st)}
+                              style={{
+                                ...s.settlementToggle,
+                                color: st.status === 'paid' ? '#4ade80' : '#fbbf24',
+                                background: st.status === 'paid' ? 'rgba(74,222,128,0.15)' : 'rgba(251,191,36,0.15)',
+                              }}
+                            >
+                              {st.status === 'paid' ? '✓ Paid' : 'Mark Paid'}
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+            {/* -------------- END BILL SPLITTING -------------- */}
 
             <section>
               <h2 style={s.sectionTitle}>Transaction History</h2>
@@ -381,29 +724,12 @@ function App() {
         <div className="modalOverlay" style={s.modalOverlay} onClick={() => !submitting && setShowConfirm(false)}>
           <div style={s.modal} onClick={e => e.stopPropagation()}>
             <h3 style={s.modalTitle}>Confirm Transfer</h3>
-            <div style={s.modalRow}>
-              <span style={s.modalLabel}>From</span>
-              <span style={s.modalValue}>{fromAccount.name} (#{fromAccount.id})</span>
-            </div>
-            <div style={s.modalRow}>
-              <span style={s.modalLabel}>To</span>
-              <span style={s.modalValue}>{toAccount ? `${toAccount.name} (#${toAccount.id})` : `Account #${form.toAccountId}`}</span>
-            </div>
-            <div style={s.modalRow}>
-              <span style={s.modalLabel}>Amount</span>
-              <span style={s.modalValue}>{paiseAmount ? formatPaise(paiseAmount) : '—'}</span>
-            </div>
-            {form.category && (
-              <div style={s.modalRow}>
-                <span style={s.modalLabel}>Category</span>
-                <span style={s.modalValue}>{form.category}</span>
-              </div>
-            )}
+            <div style={s.modalRow}><span style={s.modalLabel}>From</span><span style={s.modalValue}>{fromAccount.name} (#{fromAccount.id})</span></div>
+            <div style={s.modalRow}><span style={s.modalLabel}>To</span><span style={s.modalValue}>{toAccount ? `${toAccount.name} (#${toAccount.id})` : `Account #${form.toAccountId}`}</span></div>
+            <div style={s.modalRow}><span style={s.modalLabel}>Amount</span><span style={s.modalValue}>{paiseAmount ? formatPaise(paiseAmount) : '—'}</span></div>
+            {form.category && <div style={s.modalRow}><span style={s.modalLabel}>Category</span><span style={s.modalValue}>{form.category}</span></div>}
             <div style={s.modalDivider} />
-            <div style={s.modalRow}>
-              <span style={s.modalLabel}>Balance before</span>
-              <span style={s.modalValue}>{formatPaise(fromAccount.balance)}</span>
-            </div>
+            <div style={s.modalRow}><span style={s.modalLabel}>Balance before</span><span style={s.modalValue}>{formatPaise(fromAccount.balance)}</span></div>
             <div style={s.modalRow}>
               <span style={s.modalLabel}>Balance after</span>
               <span style={{ ...s.modalValue, color: '#4ade80', fontWeight: 700 }}>
@@ -426,7 +752,7 @@ function App() {
 const s: Record<string, React.CSSProperties> = {
   page: { minHeight: '100vh', background: '#0a0a0f', fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", color: '#f2f2f5', padding: '56px 20px' },
   container: { maxWidth: 780, margin: '0 auto' },
-  header: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 24 },
+  header: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 24, flexWrap: 'wrap', gap: 10 },
   logo: { display: 'flex', alignItems: 'center', gap: 10 },
   logoIcon: { width: 34, height: 34, borderRadius: 10, background: 'linear-gradient(135deg,#8b5cf6,#6d28d9)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, fontSize: 16 },
   brand: { fontSize: 20, fontWeight: 700, letterSpacing: '-0.02em' },
@@ -458,6 +784,7 @@ const s: Record<string, React.CSSProperties> = {
   accountBalance: { fontSize: 28, fontWeight: 800, letterSpacing: '-0.02em' },
   card: { background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.08)', borderRadius: 20, padding: 28, marginBottom: 36 },
   sectionTitle: { fontSize: 16, fontWeight: 700, marginTop: 0, marginBottom: 20 },
+  subSectionTitle: { fontSize: 14, fontWeight: 700, marginTop: 24, marginBottom: 12 },
   subtext: { fontSize: 13, color: '#a1a1aa', marginTop: 0, marginBottom: 20 },
   budgetHeaderRow: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' },
   monthLabel: { fontSize: 12, color: '#8b5cf6', fontWeight: 600 },
@@ -489,7 +816,7 @@ const s: Record<string, React.CSSProperties> = {
   rowIcon: { width: 36, height: 36, borderRadius: 10, background: 'rgba(139,92,246,0.15)', color: '#a78bfa', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 16 },
   rowFlow: { fontSize: 14, fontWeight: 600, display: 'flex', alignItems: 'center', flexWrap: 'wrap' },
   rowDate: { fontSize: 12, color: '#71717a', marginTop: 4 },
-  rowRight: { textAlign: 'right' },
+  rowRight: { textAlign: 'right', display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 },
   rowAmount: { fontSize: 15, fontWeight: 700 },
   statusBadge: { display: 'inline-block', marginTop: 4, background: 'rgba(34,197,94,0.15)', color: '#4ade80', fontSize: 11, fontWeight: 600, padding: '2px 8px', borderRadius: 6, textTransform: 'capitalize' },
   modalOverlay: { position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100, padding: 20 },
@@ -500,6 +827,23 @@ const s: Record<string, React.CSSProperties> = {
   modalValue: { fontWeight: 600 },
   modalDivider: { height: 1, background: 'rgba(255,255,255,0.08)', margin: '12px 0' },
   modalActions: { display: 'flex', gap: 10, marginTop: 24 },
+  // Bill splitting specific
+  groupPills: { display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 8 },
+  groupPill: { background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 999, padding: '8px 16px', fontSize: 13, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 },
+  groupPillActive: { background: 'rgba(139,92,246,0.2)', border: '1px solid rgba(139,92,246,0.5)', color: '#c4b5fd' },
+  groupPillCount: { fontSize: 11, color: '#71717a', fontWeight: 400 },
+  groupDetailBox: { marginTop: 24, paddingTop: 24, borderTop: '1px solid rgba(255,255,255,0.08)' },
+  groupDetailHeader: { marginBottom: 18 },
+  groupDetailTitle: { fontSize: 18, fontWeight: 800, margin: 0, marginBottom: 6 },
+  groupMembersList: { fontSize: 12, color: '#a1a1aa' },
+  balanceGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(160px,1fr))', gap: 10, marginBottom: 20 },
+  balanceCard: { background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: 12, padding: '12px 14px' },
+  balanceName: { fontSize: 13, fontWeight: 700, marginBottom: 4 },
+  balanceAmount: { fontSize: 12, fontWeight: 600 },
+  customSplitBox: { background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: 12, padding: 16, marginBottom: 20 },
+  customSplitGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(140px,1fr))', gap: 12 },
+  settleHeaderRow: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 24, marginBottom: 4 },
+  settlementToggle: { border: 'none', borderRadius: 8, padding: '4px 10px', fontSize: 11, fontWeight: 700, cursor: 'pointer', height: 'auto' },
 };
 
 export default App;

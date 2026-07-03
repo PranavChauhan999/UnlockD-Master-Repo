@@ -37,6 +37,58 @@ export async function initDb() {
     );
   `);
 
+  // ---- Feature 3: Bill Splitting tables ----
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS groups (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      created_at TIMESTAMP DEFAULT NOW()
+    );
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS group_members (
+      id SERIAL PRIMARY KEY,
+      group_id INT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+      name TEXT NOT NULL
+    );
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS expenses (
+      id SERIAL PRIMARY KEY,
+      group_id INT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+      description TEXT NOT NULL,
+      amount BIGINT NOT NULL CHECK (amount > 0),
+      paid_by INT NOT NULL REFERENCES group_members(id),
+      split_type TEXT NOT NULL DEFAULT 'equal',
+      created_at TIMESTAMP DEFAULT NOW()
+    );
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS expense_splits (
+      id SERIAL PRIMARY KEY,
+      expense_id INT NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
+      member_id INT NOT NULL REFERENCES group_members(id),
+      amount_owed BIGINT NOT NULL CHECK (amount_owed >= 0)
+    );
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS settlements (
+      id SERIAL PRIMARY KEY,
+      group_id INT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+      from_member_id INT NOT NULL REFERENCES group_members(id),
+      to_member_id INT NOT NULL REFERENCES group_members(id),
+      amount BIGINT NOT NULL CHECK (amount > 0),
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at TIMESTAMP DEFAULT NOW(),
+      settled_at TIMESTAMP
+    );
+  `);
+  // ---- end Feature 3 tables ----
+
   const colCheck = await pool.query(`
     SELECT data_type FROM information_schema.columns
     WHERE table_name = 'accounts' AND column_name = 'balance'
