@@ -8,15 +8,15 @@ const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
 const CATEGORY_MAP: [string[], string][] = [
-  [['swiggy', 'zomato', 'restaurant', 'cafe', 'food', 'dining'], 'Food & Dining'],
-  [['uber', 'ola', 'rapido', 'metro', 'fuel', 'petrol', 'diesel'], 'Transport'],
-  [['amazon', 'flipkart', 'myntra', 'ajio', 'shopping'], 'Shopping'],
-  [['netflix', 'spotify', 'hotstar', 'prime video', 'youtube'], 'Entertainment'],
-  [['rent', 'landlord'], 'Rent'],
-  [['electricity', 'water bill', 'gas bill', 'broadband', 'wifi', 'recharge', 'jio', 'airtel'], 'Utilities'],
-  [['pharmacy', 'hospital', 'clinic', 'medical', 'doctor'], 'Healthcare'],
-  [['school', 'college', 'tuition', 'course', 'udemy', 'coursera'], 'Education'],
-  [['salary', 'payroll'], 'Income'],
+  [['swiggy', 'zomato', 'restaurant', 'cafe', 'food', 'dining'], 'food & dining'],
+  [['uber', 'ola', 'rapido', 'metro', 'fuel', 'petrol', 'diesel'], 'transport'],
+  [['amazon', 'flipkart', 'myntra', 'ajio', 'shopping'], 'shopping'],
+  [['netflix', 'spotify', 'hotstar', 'prime video', 'youtube'], 'entertainment'],
+  [['rent', 'landlord'], 'rent'],
+  [['electricity', 'water bill', 'gas bill', 'broadband', 'wifi', 'recharge', 'jio', 'airtel'], 'utilities'],
+  [['pharmacy', 'hospital', 'clinic', 'medical', 'doctor'], 'healthcare'],
+  [['school', 'college', 'tuition', 'course', 'udemy', 'coursera'], 'education'],
+  [['salary', 'payroll'], 'income'],
 ];
 
 function categorizeMerchant(text: string): string {
@@ -24,7 +24,12 @@ function categorizeMerchant(text: string): string {
   for (const [keywords, category] of CATEGORY_MAP) {
     if (keywords.some((k) => m.includes(k))) return category;
   }
-  return 'Uncategorized';
+  return 'uncategorized';
+}
+
+function normalizeCategory(raw: unknown): string {
+  if (typeof raw !== 'string' || !raw.trim()) return 'uncategorized';
+  return raw.trim().toLowerCase();
 }
 
 function parseDateFlexible(str: string): string | null {
@@ -81,7 +86,6 @@ async function detectRecurring() {
   return recurringIds;
 }
 
-// ---------- List imports ----------
 router.get('/', async (_req, res) => {
   const result = await pool.query(
     'SELECT * FROM imported_transactions ORDER BY transaction_date DESC NULLS LAST, created_at DESC'
@@ -89,17 +93,12 @@ router.get('/', async (_req, res) => {
   res.json(result.rows);
 });
 
-// ---------- CSV import ----------
 router.post('/csv', upload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
   let records: Record<string, any>[];
   try {
-    records = parse(req.file.buffer.toString('utf-8'), {
-      columns: true,
-      skip_empty_lines: true,
-      trim: true,
-    });
+    records = parse(req.file.buffer.toString('utf-8'), { columns: true, skip_empty_lines: true, trim: true });
   } catch (err: any) {
     return res.status(400).json({ error: 'Could not parse CSV: ' + err.message });
   }
@@ -116,7 +115,7 @@ router.post('/csv', upload.single('file'), async (req, res) => {
     if (isNaN(amountNum) || amountNum === 0) continue;
 
     const paise = Math.round(Math.abs(amountNum) * 100);
-    const merchant = merchantCol ? String(row[merchantCol] ?? '').trim() : null;
+    const merchant = merchantCol ? String(row[merchantCol] ?? '').trim().slice(0, 500) || null : null;
     const dateVal = dateCol ? parseDateFlexible(String(row[dateCol] ?? '')) : null;
     const category = categorizeMerchant(merchant || '');
 
@@ -131,7 +130,6 @@ router.post('/csv', upload.single('file'), async (req, res) => {
   res.status(201).json({ imported: inserted.length, transactions: inserted });
 });
 
-// ---------- PDF import ----------
 router.post('/pdf', upload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded.' });
 
@@ -156,7 +154,7 @@ router.post('/pdf', upload.single('file'), async (req, res) => {
 
     const paise = Math.round(amountNum * 100);
     const dateVal = parseDateFlexible(dateStr);
-    const merchant = desc.trim();
+    const merchant = desc.trim().slice(0, 500);
     const category = categorizeMerchant(merchant);
 
     const result = await pool.query(
@@ -170,29 +168,27 @@ router.post('/pdf', upload.single('file'), async (req, res) => {
   res.status(201).json({ imported: inserted.length, transactions: inserted });
 });
 
-// ---------- Update category ----------
 router.patch('/:id', async (req, res) => {
   const id = Number(req.params.id);
-  const { category } = req.body;
   if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid id.' });
-  if (!category || typeof category !== 'string') return res.status(400).json({ error: 'category is required.' });
+  if (typeof req.body.category !== 'string' || !req.body.category.trim()) {
+    return res.status(400).json({ error: 'category is required.' });
+  }
 
   const result = await pool.query(
     'UPDATE imported_transactions SET category = $1 WHERE id = $2 RETURNING *',
-    [category.trim(), id]
+    [normalizeCategory(req.body.category), id]
   );
   if (result.rows.length === 0) return res.status(404).json({ error: 'Not found.' });
   res.json(result.rows[0]);
 });
 
-// ---------- Detect recurring ----------
 router.post('/detect-recurring', async (_req, res) => {
   const ids = await detectRecurring();
   const result = await pool.query('SELECT * FROM imported_transactions WHERE is_recurring = TRUE ORDER BY merchant');
   res.json({ recurringCount: ids.length, recurring: result.rows });
 });
 
-// ---------- Delete an import row ----------
 router.delete('/:id', async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid id.' });

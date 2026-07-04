@@ -4,27 +4,51 @@ export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
 });
 
+export const DEMO_OWNER_TOKEN = 'sailors-demo-owner';
+
 export async function initDb() {
+  await pool.query(`CREATE EXTENSION IF NOT EXISTS "pgcrypto";`);
+
+  const accountsExists = await pool.query(`
+    SELECT 1 FROM information_schema.tables WHERE table_name = 'accounts'
+  `);
+  if (accountsExists.rows.length > 0) {
+    const idColCheck = await pool.query(`
+      SELECT data_type FROM information_schema.columns
+      WHERE table_name = 'accounts' AND column_name = 'id'
+    `);
+    if (idColCheck.rows[0] && idColCheck.rows[0].data_type !== 'uuid') {
+      await pool.query('DROP TABLE IF EXISTS transactions CASCADE');
+      await pool.query('DROP TABLE IF EXISTS accounts CASCADE');
+    }
+  }
+
   await pool.query(`
     CREATE TABLE IF NOT EXISTS accounts (
-      id SERIAL PRIMARY KEY,
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       name TEXT NOT NULL,
-      balance BIGINT NOT NULL DEFAULT 0
+      balance BIGINT NOT NULL DEFAULT 0,
+      owner_token TEXT NOT NULL
     );
   `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_accounts_owner ON accounts(owner_token);`);
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS transactions (
       id SERIAL PRIMARY KEY,
-      from_account_id INT REFERENCES accounts(id),
-      to_account_id INT REFERENCES accounts(id),
+      from_account_id UUID REFERENCES accounts(id),
+      to_account_id UUID REFERENCES accounts(id),
       amount BIGINT NOT NULL CHECK (amount > 0),
       status TEXT NOT NULL DEFAULT 'completed',
       idempotency_key TEXT UNIQUE,
       category TEXT,
+      description TEXT,
+      merchant TEXT,
       created_at TIMESTAMP DEFAULT NOW()
     );
   `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_transactions_created_at ON transactions(created_at);`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category);`);
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS budgets (
@@ -101,29 +125,14 @@ export async function initDb() {
       created_at TIMESTAMP DEFAULT NOW()
     );
   `);
-
-  const colCheck = await pool.query(`
-    SELECT data_type FROM information_schema.columns
-    WHERE table_name = 'accounts' AND column_name = 'balance'
-  `);
-  if (colCheck.rows[0] && colCheck.rows[0].data_type !== 'bigint') {
-    await pool.query(`ALTER TABLE accounts ALTER COLUMN balance TYPE BIGINT USING ROUND(balance * 100)::BIGINT`).catch(() => {});
-    await pool.query(`ALTER TABLE transactions ALTER COLUMN amount TYPE BIGINT USING ROUND(amount * 100)::BIGINT`).catch(() => {});
-    await pool.query(`ALTER TABLE budgets ALTER COLUMN limit_amount TYPE BIGINT USING ROUND(limit_amount * 100)::BIGINT`).catch(() => {});
-  }
-
-  await pool.query(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS category TEXT;`);
-  await pool.query(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS description TEXT;`);
-  await pool.query(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS merchant TEXT;`);
-  await pool.query(`CREATE INDEX IF NOT EXISTS idx_transactions_created_at ON transactions(created_at);`);
-  await pool.query(`CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category);`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_imports_merchant ON imported_transactions(merchant);`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_imports_date ON imported_transactions(transaction_date);`);
 
   const result = await pool.query('SELECT COUNT(*) FROM accounts');
   if (parseInt(result.rows[0].count) === 0) {
     await pool.query(
-      "INSERT INTO accounts (name, balance) VALUES ('Checking', 100000), ('Savings', 50000)"
+      'INSERT INTO accounts (name, balance, owner_token) VALUES ($1, $2, $3), ($4, $5, $6)',
+      ['Checking', 100000, DEMO_OWNER_TOKEN, 'Savings', 50000, DEMO_OWNER_TOKEN]
     );
   }
 }

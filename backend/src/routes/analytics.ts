@@ -5,7 +5,7 @@ const router = Router();
 
 router.get('/summary', async (_req, res) => {
   const byCategory = await pool.query(`
-    SELECT COALESCE(category, 'Uncategorized') as category, SUM(amount) as total, COUNT(*) as count
+    SELECT COALESCE(category, 'uncategorized') as category, SUM(amount) as total, COUNT(*) as count
     FROM imported_transactions GROUP BY category ORDER BY total DESC
   `);
 
@@ -13,7 +13,7 @@ router.get('/summary', async (_req, res) => {
     SELECT to_char(transaction_date, 'YYYY-MM') as month, SUM(amount) as total
     FROM imported_transactions
     WHERE transaction_date IS NOT NULL
-    GROUP BY month ORDER BY month
+    GROUP BY month ORDER BY month ASC
   `);
 
   const topMerchants = await pool.query(`

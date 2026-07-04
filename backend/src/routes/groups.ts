@@ -3,11 +3,8 @@ import { pool } from '../db';
 
 const router = Router();
 
-// ---------- Create group ----------
-// POST /api/groups  { name, members: string[] }
 router.post('/', async (req, res) => {
   const { name, members } = req.body;
-
   if (!name || typeof name !== 'string' || !name.trim()) {
     return res.status(400).json({ error: 'Group name is required.' });
   }
@@ -21,10 +18,7 @@ router.post('/', async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const groupResult = await client.query(
-      'INSERT INTO groups (name) VALUES ($1) RETURNING *',
-      [name.trim()]
-    );
+    const groupResult = await client.query('INSERT INTO groups (name) VALUES ($1) RETURNING *', [name.trim()]);
     const group = groupResult.rows[0];
 
     const memberRows = [];
@@ -46,7 +40,6 @@ router.post('/', async (req, res) => {
   }
 });
 
-// ---------- List groups ----------
 router.get('/', async (_req, res) => {
   const groups = await pool.query('SELECT * FROM groups ORDER BY created_at DESC');
   const results = await Promise.all(
@@ -58,7 +51,6 @@ router.get('/', async (_req, res) => {
   res.json(results);
 });
 
-// ---------- Get single group with expenses, balances, settlements ----------
 router.get('/:id', async (req, res) => {
   const groupId = Number(req.params.id);
   if (!Number.isInteger(groupId)) return res.status(400).json({ error: 'Invalid group id.' });
@@ -92,9 +84,6 @@ router.get('/:id', async (req, res) => {
   });
 });
 
-// ---------- Add an expense ----------
-// POST /api/groups/:id/expenses
-// { description, amount (integer paise), paidBy (member id), splitType: 'equal'|'custom', splits?: [{memberId, amount}] }
 router.post('/:id/expenses', async (req, res) => {
   const groupId = Number(req.params.id);
   const { description, amount, paidBy, splitType, splits } = req.body;
@@ -125,7 +114,7 @@ router.post('/:id/expenses', async (req, res) => {
   if (splitType === 'equal') {
     const n = memberIds.length;
     const base = Math.floor(amount / n);
-    const remainder = amount - base * n; // distribute leftover paise, exact, no float drift
+    const remainder = amount - base * n;
     computedSplits = memberIds.map((id, idx) => ({
       memberId: id,
       amount: base + (idx < remainder ? 1 : 0),
@@ -176,7 +165,6 @@ router.post('/:id/expenses', async (req, res) => {
   }
 });
 
-// ---------- Compute net balances for a group ----------
 async function computeBalances(groupId: number) {
   const members = await pool.query('SELECT * FROM group_members WHERE group_id = $1 ORDER BY id', [groupId]);
   const balanceMap = new Map<number, bigint>();
@@ -196,12 +184,10 @@ async function computeBalances(groupId: number) {
   return members.rows.map((m) => ({
     memberId: m.id,
     name: m.name,
-    balance: balanceMap.get(m.id)!.toString(), // positive = is owed money, negative = owes money
+    balance: balanceMap.get(m.id)!.toString(),
   }));
 }
 
-// ---------- Generate optimized settlements (minimum transaction greedy netting) ----------
-// POST /api/groups/:id/settle
 router.post('/:id/settle', async (req, res) => {
   const groupId = Number(req.params.id);
   if (!Number.isInteger(groupId)) return res.status(400).json({ error: 'Invalid group id.' });
@@ -211,7 +197,6 @@ router.post('/:id/settle', async (req, res) => {
 
   const balances = await computeBalances(groupId);
 
-  // Split into creditors (owed money, balance > 0) and debtors (owe money, balance < 0)
   const creditors = balances
     .filter((b) => BigInt(b.balance) > 0n)
     .map((b) => ({ memberId: b.memberId, name: b.name, amount: BigInt(b.balance) }))
@@ -248,7 +233,6 @@ router.post('/:id/settle', async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    // Clear out old pending settlements so we don't accumulate stale/duplicate ones
     await client.query("DELETE FROM settlements WHERE group_id = $1 AND status = 'pending'", [groupId]);
 
     const created = [];
@@ -270,8 +254,6 @@ router.post('/:id/settle', async (req, res) => {
   }
 });
 
-// ---------- Mark a settlement paid/pending ----------
-// PATCH /api/settlements/:id  { status: 'paid' | 'pending' }
 router.patch('/settlements/:id', async (req, res) => {
   const settlementId = Number(req.params.id);
   const { status } = req.body;

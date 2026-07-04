@@ -7,6 +7,7 @@ import budgetsRouter from './routes/budgets';
 import groupsRouter from './routes/groups';
 import importsRouter from './routes/imports';
 import analyticsRouter from './routes/analytics';
+import insightsRouter from './routes/insights';
 
 dotenv.config();
 const app = express();
@@ -16,7 +17,17 @@ app.use(express.json());
 app.get('/health', (_req, res) => res.json({ status: 'ok' }));
 
 app.get('/api/accounts', async (_req, res) => {
-  const result = await pool.query('SELECT * FROM accounts');
+  const result = await pool.query('SELECT id, name, balance FROM accounts');
+  res.json(result.rows);
+});
+
+app.get('/api/accounts/mine', async (req, res) => {
+  const ownerToken = req.header('x-owner-token');
+  if (!ownerToken) return res.status(401).json({ error: 'Missing owner token.' });
+  const result = await pool.query(
+    'SELECT id, name, balance FROM accounts WHERE owner_token = $1',
+    [ownerToken]
+  );
   res.json(result.rows);
 });
 
@@ -25,6 +36,15 @@ app.use('/api/budgets', budgetsRouter);
 app.use('/api/groups', groupsRouter);
 app.use('/api/imports', importsRouter);
 app.use('/api/analytics', analyticsRouter);
+app.use('/api/insights', insightsRouter);
+
+app.use((req, res) => {
+  res.status(404).json({ error: `No route matches ${req.method} ${req.path}` });
+});
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error('Unhandled error:', err);
+  res.status(err.status || 500).json({ error: err.message || 'Internal server error.' });
+});
 
 const PORT = process.env.PORT || 3000;
 initDb()

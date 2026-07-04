@@ -3,6 +3,12 @@ import { pool } from '../db';
 
 const router = Router();
 
+function normalizeCategory(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function currentMonthKey(date = new Date()) {
   return date.toISOString().slice(0, 7);
 }
@@ -53,10 +59,11 @@ router.get('/', async (req, res) => {
 });
 
 router.post('/', async (req, res) => {
-  const { category, limit, month } = req.body;
+  const { limit, month } = req.body;
+  const category = normalizeCategory(req.body.category);
   const targetMonth = month || currentMonthKey();
 
-  if (!category || typeof category !== 'string' || !Number.isInteger(limit) || limit <= 0) {
+  if (!category || !Number.isInteger(limit) || limit <= 0) {
     return res.status(400).json({ error: 'category and a positive integer limit (in paise) are required.' });
   }
 
@@ -64,7 +71,7 @@ router.post('/', async (req, res) => {
     const result = await pool.query(
       `INSERT INTO budgets (category, month, limit_amount) VALUES ($1, $2, $3)
        ON CONFLICT (category, month) DO UPDATE SET limit_amount = $3 RETURNING *`,
-      [category.trim(), targetMonth, limit]
+      [category, targetMonth, limit]
     );
     res.status(201).json(result.rows[0]);
   } catch (err: any) {
