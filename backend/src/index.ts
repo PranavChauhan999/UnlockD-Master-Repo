@@ -17,18 +17,28 @@ app.use(express.json());
 app.get('/health', (_req, res) => res.json({ status: 'ok' }));
 
 app.get('/api/accounts', async (_req, res) => {
-  const result = await pool.query('SELECT id, name, balance FROM accounts');
-  res.json(result.rows);
+  try {
+    const result = await pool.query('SELECT * FROM accounts ORDER BY name');
+    res.json(result.rows);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.get('/api/accounts/mine', async (req, res) => {
-  const ownerToken = req.header('x-owner-token');
-  if (!ownerToken) return res.status(401).json({ error: 'Missing owner token.' });
-  const result = await pool.query(
-    'SELECT id, name, balance FROM accounts WHERE owner_token = $1',
-    [ownerToken]
-  );
-  res.json(result.rows);
+  const token = req.headers['x-owner-token'];
+  if (typeof token !== 'string' || !token) {
+    return res.status(401).json({ error: 'Missing owner token.' });
+  }
+  try {
+    const result = await pool.query(
+      'SELECT * FROM accounts WHERE owner_token = $1 ORDER BY name',
+      [token]
+    );
+    res.json(result.rows);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.use('/api/transactions', transactionsRouter);

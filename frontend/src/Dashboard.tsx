@@ -59,7 +59,9 @@ function currentMonthLabel() { return new Date().toLocaleDateString('en-IN', { m
 function metricColor(v: number) { if (v >= 70) return '#4ade80'; if (v >= 40) return '#fbbf24'; return '#f87171'; }
 function insightIcon(severity: string) { if (severity === 'positive') return '📈'; if (severity === 'warning') return '⚠️'; return '💡'; }
 
-function Dashboard() {
+interface DashboardProps { userName: string; onLogout: () => void; }
+
+function Dashboard({ userName, onLogout }: DashboardProps) {
   const [activeTab, setActiveTab] = useState<TabId>('overview');
   const [ownerToken] = useState<string>(() => getOwnerToken());
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -322,7 +324,7 @@ function Dashboard() {
 
   const todaysTx = transactions.filter(t => isToday(t.created_at));
   const successfulTx = transactions.filter(t => t.status === 'completed');
-  const totalLiquidity = accounts.reduce((sum, a) => sum + Number(BigInt(a.balance)), 0);
+  const totalLiquidity = myAccounts.reduce((sum, a) => sum + Number(BigInt(a.balance)), 0);
   const alertBudgets = budgets.filter(b => b.status === 'warning' || b.status === 'exceeded');
   const statusColor = (status: string) => status === 'exceeded' ? '#f87171' : status === 'warning' ? '#fbbf24' : '#4ade80';
   const statusBg = (status: string) => status === 'exceeded' ? 'rgba(248,113,113,0.15)' : status === 'warning' ? 'rgba(251,191,36,0.15)' : 'rgba(74,222,128,0.15)';
@@ -382,6 +384,8 @@ function Dashboard() {
         <div style={s.headerRight}>
           <span style={s.liveDot} />
           <span style={s.badge}>Live · Connected</span>
+          <span style={{ fontSize: 13, color: '#fca5a5', fontWeight: 600 }}>👤 {userName}</span>
+          <button onClick={onLogout} style={{ background: 'rgba(239,68,68,0.15)', color: '#fca5a5', border: '1px solid rgba(239,68,68,0.3)', borderRadius: 8, padding: '6px 14px', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>Sign Out</button>
         </div>
       </header>
 
@@ -484,7 +488,7 @@ function Dashboard() {
                     { icon: '💸', bg: 'rgba(239,68,68,0.15)', label: "Today's Transfers", value: todaysTx.length },
                     { icon: '💰', bg: 'rgba(255,255,255,0.08)', label: 'Volume Today', value: formatPaise(todaysTx.reduce((sum, t) => sum + Number(BigInt(t.amount)), 0)) },
                     { icon: '✅', bg: 'rgba(74,222,128,0.15)', label: 'Successful Transfers', value: successfulTx.length },
-                    { icon: '🏦', bg: 'rgba(251,191,36,0.15)', label: 'Active Accounts', value: accounts.length },
+                    { icon: '🏦', bg: 'rgba(251,191,36,0.15)', label: 'Active Accounts', value: myAccounts.length },
                   ].map((st, i) => (
                     <div key={i} className="card3d" style={s.statCard}>
                       <div style={s.statIconRow}><span style={{ ...s.statIcon, background: st.bg }}>{st.icon}</span></div>
@@ -506,7 +510,7 @@ function Dashboard() {
                     })}
                   </div>
                   <div style={s.liquidityLegend}>
-                    {accounts.map((a, i) => (
+                    {myAccounts.map((a, i) => (
                       <span key={a.id} style={s.legendItem}>
                         <span style={{ ...s.legendDot, background: i === 0 ? '#ef4444' : '#991b1b' }} />
                         {a.name} — {formatPaise(a.balance)}
@@ -516,8 +520,8 @@ function Dashboard() {
                 </section>
 
                 <section style={s.accountsGrid}>
-                  {accounts.length === 0 && <EmptyState icon="💳" text="No accounts found." />}
-                  {accounts.map((a, i) => (
+                  {myAccounts.length === 0 && <EmptyState icon="💳" text="No accounts found." />}
+                  {myAccounts.map((a, i) => (
                     <div key={a.id} className="accountFloat card3d" style={{ ...s.accountCard, background: i === 0 ? s.gradientA as any : s.gradientB as any, animationDelay: `${i * 0.5}s` }}>
                       <div style={s.accountTop}>
                         <span style={s.accountLabel}>ACCOUNT {a.id.slice(0, 8).toUpperCase()}…</span>
